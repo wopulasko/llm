@@ -34,7 +34,7 @@ my $want_help = grep { $_ eq '--help' || $_ eq '-h' } @ARGV;
 
 if ($want_help) {
     print <<'HELP';
-Usage: agenti.pl [--no-context] [--help]
+Usage: agenti.pl [--no-context] [--help] [message ...]
 
 Interactive shell agent. Type a task, confirm the shell commands it
 proposes and it will execute them for you.  Ordinary conversation is
@@ -43,6 +43,9 @@ answered directly, with no shell command involved.
 By default the agent holds the context of the conversation: every new
 task can build on everything that was asked, executed and answered
 before.
+
+A message given on the command line becomes the very first task: it is
+handled right away, and afterwards the interactive prompt takes over.
 
 Options:
       --no-context   Hold no previous context: every task is handled
@@ -86,14 +89,18 @@ HELP
 }
 
 my $no_context = 0;
+my @init;    # words of a message passed on the command line: the first task
 for my $arg (@ARGV) {
     if ($arg eq '--no-context') {
         $no_context = 1;
     }
-    else {
+    elsif ($arg =~ /\A-/) {
         print STDERR "agenti.pl: invalid option '$arg'\n";
         print STDERR "Try 'agenti.pl --help' for more information.\n";
         exit 2;
+    }
+    else {
+        push @init, $arg;
     }
 }
 
@@ -119,21 +126,31 @@ my $MEMORY_DIR =
 my $INDEX_FILE   = "$MEMORY_DIR/index.md";
 my $SKILLS_FILE  = "$MEMORY_DIR/skills/skills.md";
 my $INDEX_LIMIT  = 3000;
-my $SKILLS_LIMIT = 1000;
+my $SKILLS_LIMIT = 2000;
 my $MEM_MARKER   = 'Persistent memory';    # how the context message starts
 my $mem_slot;    # position of that message inside @messages
 
 memory_load();
 
 while (1) {
-    print $GREEN . 'agent> ' . $RESET;
-    my $task = <STDIN>;
-    exit 0 unless defined $task;
-    chomp $task;
+    # A message passed on the command line is taken as the very first
+    # task; after it, the prompt keeps reading from STDIN as before.
+    my $task;
+    if (@init) {
+        $task = shift @init;
+        print $GREEN . 'agent> ' . $task . $RESET . "\n";
+    }
+    else {
+        print $GREEN . 'agent> ' . $RESET;
+        $task = <STDIN>;
+        exit 0 unless defined $task;
+        chomp $task;
 
-    # A terminal has already echoed what was typed; print the query in the
-    # user-query colour only when the input came from a pipe or a file.
-    print $GREEN . $task . $RESET . "\n" unless -t STDIN;
+        # A terminal has already echoed what was typed; print the query
+        # in the user-query colour only when the input came from a pipe
+        # or a file.
+        print $GREEN . $task . $RESET . "\n" unless -t STDIN;
+    }
     $after_blank = 0;    # the query now stands on a line of its own
 
     if ($task eq 'exit' || $task eq 'quit') {
