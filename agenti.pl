@@ -10,6 +10,8 @@ use strict;
 use warnings;
 
 use File::Path qw(make_path);    # ~/.agent_memory/ is created on demand
+use File::Temp qw(tempfile);     # request bodies must not live in argv
+use JSON::PP ();                 # build the API payload safely
 
 # Subdued, conventional ANSI colours:
 #   green   - user query
@@ -36,7 +38,7 @@ if ($want_help) {
     print <<'HELP';
 Usage: agenti.pl [--no-context] [--help] [message ...]
 
-Interactive shell agent. Type a task, confirm the shell commands it
+Interactive shell agent. Type a task, confirm the Bash commands it
 proposes and it will execute them for you.  Ordinary conversation is
 answered directly, with no shell command involved.
 
@@ -189,7 +191,7 @@ while (1) {
 
     while (1) {
         my $prompt = <<"PROMPT";
-You are a shell agent.
+You are a Bash shell agent. Every COMMAND is executed with `bash -c`.
 
 Task:
 $task
@@ -199,7 +201,7 @@ $history
 
 Persistent memory:
 Your persistent memory lives in ~/.agent_memory/index.md (at most
-3000 words) and ~/.agent_memory/skills/skills.md (at most 1000
+3000 words) and ~/.agent_memory/skills/skills.md (at most 2000
 words), both loaded as plain Markdown at the start of this
 conversation.  You manage them yourself: whenever a task produces
 something worth remembering (a fact, a preference, an outcome, a
@@ -209,18 +211,19 @@ task yields a reusable skill, put the script in
 files with a shell command when needed and never let either file
 exceed its word limit.
 
-Return EXACTLY ONE of:
-COMMAND: <one shell command>
+Return EXACTLY ONE of these lines and nothing else:
+COMMAND: <one Bash command>
 RESPONSE: <plain-text reply to the user>
 DONE: <short explanation>
 
-Use COMMAND only when a shell command must be run to accomplish the
+Use COMMAND only when a Bash command must be run to accomplish the
 task.  Use RESPONSE for ordinary conversation: greetings, questions,
 small talk and any message that needs no shell - answer with text
 alone and never invoke a shell just to reply.  Use DONE when the
 executed commands have completed the task; add a short explanation.
 
-Do not use markdown fences.
+Never return more than one of those lines in a reply, and never wrap a
+command in markdown fences.
 PROMPT
         chomp $prompt;
 
@@ -233,7 +236,7 @@ PROMPT
             unless $no_context;
 
         if ($response =~ /^COMMAND: /) {
-            my $cmd = substr($response, length('COMMAND: '));
+            my $cmd = san(substr($response, length('COMMAND: ')));
 
             print_block($YELLOW . '$ ' . $cmd . $RESET . "\n");
             print $YELLOW . 'Execute? [y/N] ' . $RESET;
@@ -267,7 +270,7 @@ PROMPT
             }
         }
         elsif ($response =~ /^RESPONSE: /) {
-            my $msg = substr($response, length('RESPONSE: '));
+            my $msg = san(substr($response, length('RESPONSE: ')));
             print_block($MAGENTA . $msg . $RESET . "\n");
             # A chat answer ends this turn just like DONE, but nothing
             # was executed, so the execution history stays untouched.
@@ -276,7 +279,7 @@ PROMPT
             last;
         }
         elsif ($response =~ /^DONE: /) {
-            my $msg = substr($response, length('DONE: '));
+            my $msg = san(substr($response, length('DONE: ')));
             print_block($MAGENTA . $msg . $RESET . "\n");
             # The LLM's answer ends this turn: put a new line between
             # it and the prompt where the next question is asked.
@@ -426,44 +429,392 @@ sub print_block {
 sub llm_response {
     my ($prompt, $messages) = @_;
 
-    # Replay every earlier turn as its own message, then ask about the
-    # current prompt; with an empty $messages this degenerates to a
-    # single user message, i.e. exactly the old request format.
-    my (@jq_args, @jq_msgs);
-    my $i = 0;
+    # Build the request in the Perl process.  Passing the conversation as
+    # command-line arguments (jq --arg ... and curl -d ...) makes the
+    # kernel reject execve() with E2BIG ("Argument list too long") once
+    # the conversation grows past the per-argument/ARG_MAX limit.
+    my @payload_messages;
     for my $msg (@$messages) {
-        my $var = 'c' . $i++;
-        push @jq_args, '--arg', $var, san($msg->{content});
-        push @jq_msgs, '{role:"' . $msg->{role} . '",content:$' . $var . '}';
+        push @payload_messages, {
+            role    => $msg->{role},
+            content => san($msg->{content}),
+        };
     }
-    push @jq_args, '--arg', 'p', san($prompt);
-    push @jq_msgs, '{role:"user",content:$p}';
+    push @payload_messages, {
+        role    => 'user',
+        content => san($prompt),
+    };
 
-    my $jq_program = '{model:"xiaomi/mimo-v2.6-flash",'
-        . 'messages:[' . join(',', @jq_msgs) . '],'
-        . 'temperature:0}';
-    my $build = 'jq -n '
-        . join(' ', map { sh_quote($_) } @jq_args) . ' '
-        . sh_quote($jq_program);
-    my $payload = qx{$build};
-    $payload =~ s/\n+\z//;    # command substitution would strip them
+    my $payload = JSON::PP->new->encode({
+        model       => 'deepseek-v4.1-flash-1214',
+        messages    => \@payload_messages,
+        temperature => 0,
+    });
 
-    my $call = 'curl -s '
-        . sh_quote(($ENV{API_BASE} // '') . '/chat/completions')
-        . ' -H ' . sh_quote('Authorization: Bearer ' . ($ENV{VIBE_KEY} // ''))
-        . ' -H ' . sh_quote('Content-Type: application/json')
-        . ' -d ' . sh_quote($payload)
-        . ' | jq -r ' . sh_quote('.choices[0].message.content');
-    my $response = qx{$call};
-    $response =~ s/\n+\z//;
-    return $response;
+    # Put the request body in a temporary file and have curl read it from
+    # there.  The command line stays tiny no matter how large the
+    # conversation becomes.
+    my ($payload_fh, $payload_path) = tempfile(
+        'agenti-payload-XXXXXX', TMPDIR => 1, UNLINK => 1
+    );
+    binmode $payload_fh, ':raw';
+    print {$payload_fh} $payload;
+    close $payload_fh;
+
+    my @curl = (
+        'curl', '-s',
+        '-H', 'Authorization: Bearer ' . ($ENV{VIBE_KEY} // ''),
+        '-H', 'Content-Type: application/json',
+        '-d', '@' . $payload_path,
+        ($ENV{API_BASE} // '') . '/chat/completions',
+    );
+
+    my $response = '';
+    if (open my $curl_out, '-|', @curl) {
+        local $/;
+        $response = <$curl_out>;
+        $response = '' unless defined $response;
+        close $curl_out;
+    }
+    else {
+        warn "agenti.pl: cannot run curl: $!\n";
+        return '';
+    }
+
+    my $decoded = eval { JSON::PP->new->utf8->decode($response) };
+    my $content;
+    if (ref($decoded) eq 'HASH'
+        && ref($decoded->{choices}) eq 'ARRAY'
+        && ref($decoded->{choices}[0]) eq 'HASH'
+        && ref($decoded->{choices}[0]{message}) eq 'HASH')
+    {
+        $content = $decoded->{choices}[0]{message}{content};
+    }
+    return '' unless defined $content;
+
+    # DeepSeek sometimes leaks its DSML tool-call markup into the reply
+    # despite the plain-text COMMAND:/RESPONSE:/DONE: protocol.  Turn a
+    # leaked bash call back into the protocol and strip the leftover tags
+    # before the main loop looks at the response.
+    $content = normalize_llm_content($content);
+
+    # Keep the function's historical return convention: UTF-8 bytes with
+    # trailing newlines stripped.
+    utf8::encode($content);
+    $content =~ s/\n+\z//;
+    return $content;
 }
 
-## Run one shell command, stdout and stderr merged, like $(sh -c ...) ##
+## DeepSeek's leaked tool-call markup looks like:
+##
+##   <｜DSML｜tool_calls>
+##   <｜DSML｜invoke name="bash">
+##   <｜DSML｜parameter name="command" string="true">ls -la</｜DSML｜parameter>
+##   </｜DSML｜invoke>
+##   </｜DSML｜tool_calls>
+##
+## Older/malformed variants drop the DSML delimiter and look like plain
+## XML (<invoke>, <parameter>, </parameter>), or leave just a closing
+## tag such as </parameter> at the end of an otherwise valid answer.
+## None of that markup may reach the shell: it is not a command.
+sub normalize_llm_content {
+    my ($content) = @_;
+    return '' unless defined $content;
+
+    $content =~ s/\r\n?/\n/g;
+    $content =~ s/\A\x{FEFF}//;    # strip a UTF-8 BOM if the model sends one
+
+    # Models occasionally wrap the whole reply, or just the command, in
+    # a Markdown code fence despite the protocol forbidding it.
+    my $unfenced = _strip_outer_code_fences($content);
+
+    my ($kind, $body);
+    if ($unfenced =~ /\A\s*(COMMAND|RESPONSE|DONE):[ \t]?(.*)\z/s) {
+        ($kind, $body) = ($1, $2);
+    }
+    else {
+        $body = $unfenced;
+    }
+
+    if (defined $kind) {
+        # A model can accidentally emit several protocol lines in one
+        # reply, e.g. "COMMAND: echo hi\nRESPONSE: hi".  Only the first
+        # protocol item is valid; a later marker must never leak into
+        # the command text handed to the shell.
+        $body = _cut_trailing_protocol($body);
+        $body = _strip_outer_code_fences($body);
+
+        if ($kind eq 'COMMAND') {
+            my $cmd = _extract_dsml_command($body, 1);
+            $body = defined $cmd ? $cmd : $body;
+            $body = _strip_model_tags($body);
+            $body = _strip_outer_code_fences($body);
+            $body =~ s/\A\s+//;
+            $body =~ s/\s+\z//;
+        }
+        else {
+            # RESPONSE/DONE is human-readable text, never a command: only
+            # remove formatting debris and leave the wording intact.
+            $body = _strip_model_tags($body);
+            $body =~ s/[ \t]+\z//;
+            $body =~ s/\n+\z//;
+        }
+        return "$kind: $body";
+    }
+
+    # A leaked DSML bash call may arrive without a COMMAND: prefix at all.
+    # In that case the markup itself makes the intent unambiguous.
+    my $cmd = _extract_dsml_command($body);
+    if (defined $cmd) {
+        $cmd = _strip_model_tags($cmd);
+        $cmd = _strip_outer_code_fences($cmd);
+        $cmd =~ s/\A\s+//;
+        $cmd =~ s/\s+\z//;
+        return "COMMAND: $cmd";
+    }
+
+    # The model may put a preamble before the protocol line ("Here is the
+    # command:\nCOMMAND: ...").  Recover that first protocol item rather
+    # than handing the whole reply to the shell or dropping it as
+    # unexpected.
+    if ($body =~ /(?:^|\n)[ \t]*(COMMAND|RESPONSE|DONE):[ \t]?(.*)\z/ms) {
+        my ($k, $b) = ($1, $2);
+        $b = _cut_trailing_protocol($b);
+        $b = _strip_outer_code_fences($b);
+        if ($k eq 'COMMAND') {
+            my $c = _extract_dsml_command($b, 1);
+            $b = defined $c ? $c : $b;
+            $b = _strip_model_tags($b);
+            $b = _strip_outer_code_fences($b);
+            $b =~ s/\A\s+//;
+            $b =~ s/\s+\z//;
+        }
+        else {
+            $b = _strip_model_tags($b);
+            $b =~ s/[ \t]+\z//;
+            $b =~ s/\n+\z//;
+        }
+        return "$k: $b";
+    }
+
+    return _strip_model_tags($unfenced);
+}
+
+## Remove a Markdown fence that wraps the whole text (or at least its
+## first/last line).  This keeps ```bash\n...\n``` from becoming part
+## of a shell command if the model disobeys the no-fences instruction.
+sub _strip_outer_code_fences {
+    my ($text) = @_;
+    return '' unless defined $text;
+
+    # A complete fence wrapping the whole text, optionally surrounded by
+    # blank lines: unwrap it and keep exactly the inner content.
+    if ($text =~ /\A[ \t\r\n]*```[^\n]*\n(.*?)\n?[ \t]*```[ \t]*\z/s) {
+        return $1;
+    }
+    # Otherwise only remove a fence at the beginning (a model that forgot
+    # the closing fence).  Never strip a closing fence from ordinary prose
+    # that merely contains a fenced code block.
+    $text =~ s/\A[ \t\r\n]*```[^\n]*\n//;
+    return $text;
+}
+
+## Keep only the first protocol item in a body that may contain extra
+## protocol lines.  The very first line belongs to the item that was
+## already recognized and is never cut.  Heredoc bodies are skipped so
+## ordinary text that happens to look like a protocol line inside a
+## here-document survives.
+sub _cut_trailing_protocol {
+    my ($body) = @_;
+    return '' unless defined $body;
+
+    my @lines = split /(?<=\n)/, $body;
+    my @kept;
+    my $heredoc_end;
+    my $first = 1;
+
+    for my $line (@lines) {
+        if (defined $heredoc_end) {
+            push @kept, $line;
+            (my $bare = $line) =~ s/\n\z//;
+            $bare =~ s/\A\t+//;
+            undef $heredoc_end if $bare eq $heredoc_end;
+            next;
+        }
+
+        if (!$first && $line =~ /\A[ \t]*(?:COMMAND|RESPONSE|DONE):/) {
+            last;
+        }
+
+        push @kept, $line;
+        $first = 0;
+
+        if ($line =~ /(?<!<)<<(?!<)-?[ \t]*(?:'([^']+)'|"([^"]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))/) {
+            my ($sq, $dq, $bare) = ($1, $2, $3);
+            $heredoc_end = defined $sq ? $sq : defined $dq ? $dq : $bare;
+        }
+    }
+
+    return join '', @kept;
+}
+
+## Regex pieces for DSML tags.  The real delimiter is the fullwidth
+## vertical bar U+FF5C; ASCII '|' is accepted too, as are malformed
+## variants that omit the delimiter.
+sub _dsml_patterns {
+    my $bar  = qr{[\x{FF5C}|]};
+    my $mark = qr{(?:$bar\s*DSML\s*$bar|DSML\s*$bar|DSML(?=\s|/|>))\s*};
+    return ($bar, $mark);
+}
+
+## Value of one attribute in a markup tag, with or without quotes.
+sub _attr_value {
+    my ($attrs, $name) = @_;
+    return '' unless defined $attrs;
+    if ($attrs =~ /\b\Q$name\E\s*=\s*"([^"]*)"/s) {
+        return $1;
+    }
+    if ($attrs =~ /\b\Q$name\E\s*=\s*'([^']*)'/s) {
+        return $1;
+    }
+    if ($attrs =~ /\b\Q$name\E\s*=\s*([^\s>]+)/s) {
+        return $1;
+    }
+    return '';
+}
+
+## All <parameter ...>...</parameter> blocks in a reply, including the
+## DSML-qualified form.  Returns (name, value) pairs.
+sub _dsml_params {
+    my ($text) = @_;
+    my ($bar, $mark) = _dsml_patterns();
+    my @params;
+
+    while ($text =~ m{
+        <\s*(?:$mark)?\s*parameter\b([^>]*)>
+        (.*?)
+        <\s*/\s*(?:$mark)?\s*/?\s*parameter\s*>
+    }gsix) {
+        push @params, {
+            name  => _attr_value($1, 'name'),
+            value => $2,
+        };
+    }
+    return @params;
+}
+
+## Try to recover the shell command from leaked DSML/XML tool-call
+## markup.  Returns undef when the reply is not a bash call.
+sub _extract_dsml_command {
+    my ($text, $assume_command) = @_;
+    return undef unless defined $text;
+
+    my @params = _dsml_params($text);
+    for my $param (@params) {
+        return $param->{value}
+            if $param->{name} =~ /\A(?:command|cmd|shell(?:_?command)?|bash(?:_?command)?|script|code)\z/i;
+    }
+
+    # A bare, unnamed parameter is still the command when the model
+    # already used the COMMAND: protocol.
+    if ($assume_command && @params == 1 && $params[0]{name} eq '') {
+        return $params[0]{value};
+    }
+
+    my ($bar, $mark) = _dsml_patterns();
+    my $tool = '';
+    if ($text =~ m{<\s*(?:$mark)?\s*invoke\b([^>]*)>}six) {
+        $tool = _attr_value($1, 'name');
+    }
+
+    # A shell-tool call with exactly one parameter is unambiguous even
+    # when the model picked a non-standard parameter name.
+    if (@params == 1
+        && $tool =~ /(?:bash|shell|terminal|exec(?:ute)?|command|run)/i)
+    {
+        return $params[0]{value};
+    }
+
+    # Malformed variant: the command is placed straight inside <invoke>
+    # with no <parameter> wrapper.
+    if ($tool =~ /(?:bash|shell|terminal|exec(?:ute)?|command|run)/i
+        && $text =~ m{<\s*(?:$mark)?\s*invoke\b[^>]*>(.*?)<\s*/\s*(?:$mark)?\s*/?\s*invoke\s*>}six)
+    {
+        return $1;
+    }
+
+    return undef;
+}
+
+## Remove DSML and tool-call tag debris from any remaining text, while
+## keeping the contents of tags (e.g. the command inside <parameter>)
+## and never touching ordinary shell redirections like "cat < file > out".
+sub _strip_model_tags {
+    my ($text) = @_;
+    return '' unless defined $text;
+    my ($bar, $mark) = _dsml_patterns();
+
+    # First unwrap matched pairs, keeping their contents.  This handles
+    # bare <parameter>...</parameter> and <invoke>...</invoke> blocks
+    # that carry no attributes.
+    $text =~ s{
+        <\s*(?:$mark)?\s*parameter\b[^>]*>
+        (.*?)
+        <\s*/\s*(?:$mark)?\s*/?\s*parameter\s*>
+    }{$1}gsix;
+    $text =~ s{
+        <\s*(?:$mark)?\s*invoke\b[^>]*>
+        (.*?)
+        <\s*/\s*(?:$mark)?\s*/?\s*invoke\s*>
+    }{$1}gsix;
+
+    # Any remaining tag carrying the DSML delimiter is formatting debris,
+    # even if the model invented a wrapper tag name not listed below.
+    $text =~ s{
+        </?\s*$bar\s*DSML\s*$bar\s*/?\s*
+        [A-Za-z_][A-Za-z0-9_:-]*\b[^>]*>
+    }{}gsix;
+
+    # A bare <DSML> wrapper, if one ever appears.
+    $text =~ s{</?DSML\s*>}{}gsix;
+
+    # Plain XML-style closing tool-call tags, notably </parameter>.
+    # They start immediately with "</" so shell syntax such as
+    # "cat < file > out" cannot be mistaken for one.
+    $text =~ s{
+        </
+        (?:function_calls|function_call|tool_calls|tool_call|invoke|parameter)
+        \s*>
+    }{}gsix;
+
+    # Unadorned wrapper opens (<tool_calls>, <function_calls>, ...).
+    $text =~ s{
+        <
+        (?:function_calls|function_call|tool_calls|tool_call)
+        \s*>
+    }{}gsix;
+
+    # <invoke> and <parameter> only look like leaked markup when they
+    # carry attributes such as name="..."; otherwise a command like
+    # "cat < invoke > out" must be left alone.
+    $text =~ s{
+        <
+        (?:invoke|parameter)
+        \b
+        (?=[^>]*\b(?:name|string|type)\s*=)
+        [^>]*>
+    }{}gsix;
+
+    return $text;
+}
+
+## Run one Bash command, stdout and stderr merged, like $(bash -c ...) ##
 sub run_command {
     my ($cmd) = @_;
+    $cmd = san($cmd);
 
-    my $line = 'sh -c ' . sh_quote($cmd) . ' 2>&1';
+    my $shell = -x '/bin/bash' ? '/bin/bash' : 'bash';
+    my $line = sh_quote($shell) . ' -c ' . sh_quote($cmd) . ' 2>&1';
     my $output = qx{$line};
     my $rc = $?;
     $output = '' unless defined $output;
@@ -484,12 +835,11 @@ sub sh_quote {
     return "'$str'";
 }
 
-## Strip NUL bytes before a string becomes part of a shell command ##
-## Command output with binary data (e.g. head -c on an executable) ##
-## ends up in $history and then inside the prompt: execve() takes   ##
-## NUL-terminated strings, so a single NUL would silently truncate  ##
-## the jq command line and leave the shell with a broken,           ##
-## half-quoted program (Syntax error: Unterminated quoted string).  ##
+## Strip NUL bytes before a string is used as a shell command or   ##
+## serialized into the API payload.  execve() takes NUL-terminated  ##
+## strings, so a NUL would silently truncate a command or payload   ##
+## and can leave the shell with a broken, half-quoted program       ##
+## (Syntax error: Unterminated quoted string).                      ##
 sub san {
     my ($str) = @_;
     return '' unless defined $str;
